@@ -17,8 +17,9 @@
   15. Темна / світла тема з перемикачем (CSS-тема, графіки Plotly, тайли карт; зберігається в URL ?theme=)
 
 Запуск:
-    pip install streamlit pandas numpy plotly openpyxl sqlalchemy folium streamlit-folium
+    pip install -U "streamlit>=1.50" pandas numpy plotly openpyxl sqlalchemy folium streamlit-folium
     # для PostgreSQL додатково: pip install psycopg2-binary
+    # (необов'язково) безпечніший парсер KML: pip install defusedxml
     streamlit run security_ops_dashboard.py
 
 База даних:
@@ -41,6 +42,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 import zlib
+from html import escape as h_escape
 from xml.sax.saxutils import escape as xml_escape
 import urllib.parse
 import urllib.request
@@ -64,6 +66,11 @@ try:
 except ImportError:  # SQLAlchemy не встановлено — працюємо лише в пам'яті
     HAS_DB = False
 
+try:  # безпечніший XML-парсер для KML (захист від XXE / «billion laughs»)
+    import defusedxml.ElementTree as SAFE_ET
+except ImportError:
+    SAFE_ET = None
+
 # ----------------------------------------------------------------------------
 # Налаштування сторінки
 # ----------------------------------------------------------------------------
@@ -72,6 +79,24 @@ st.set_page_config(
     page_icon="🛡️",
     layout="wide",
 )
+
+MIN_STREAMLIT = (1, 50)  # потрібні width="stretch", st.fragment, st.rerun(scope=...), st.context
+
+
+def _ver_tuple(v: str) -> tuple:
+    out = []
+    for p in v.split(".")[:2]:
+        m = re.match(r"\d+", p)
+        out.append(int(m.group()) if m else 0)
+    return tuple(out)
+
+
+if _ver_tuple(st.__version__) < MIN_STREAMLIT:
+    st.error(
+        f"Потрібен Streamlit ≥ {'.'.join(map(str, MIN_STREAMLIT))}, встановлено {st.__version__}. "
+        'Оновіть: pip install -U "streamlit>=1.50" streamlit-folium'
+    )
+    st.stop()
 
 # ----------------------------------------------------------------------------
 # Константи та довідники
@@ -127,6 +152,7 @@ MAX_LOG_ROWS = 3000
 MAX_HISTORY = 90
 MAX_FC_HISTORY = 360  # довша історія для прогнозу та аномалій
 DB_URL_DEFAULT = "sqlite:///ops_center.db"
+DB_METRICS_EVERY_S = 30  # як часто писати метрики серверів у БД (з однієї сесії)
 
 STATUS_OFF = "Вимкнено"
 STATUS_COLOR[STATUS_OFF] = "#9ca3af"
@@ -263,6 +289,25 @@ PLAYBOOKS = {
         "Провести розбір причин",
     ],
 }
+
+
+# ----------------------------------------------------------------------------
+# Захист експорту (Excel/CSV formula injection)
+# ----------------------------------------------------------------------------
+def _csv_safe_value(v):
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
+def csv_safe(df: pd.DataFrame) -> pd.DataFrame:
+    """Нейтралізує значення, що починаються з = + - @ (виконуються як формули в Excel)."""
+    out = df.copy()
+    for c in out.columns:
+        s = out[c]
+        if s.dtype == object or pd.api.types.is_string_dtype(s):
+            out[c] = s.map(_csv_safe_value)
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -453,7 +498,11 @@ def tick_servers() -> None:
     ss.disk_hist = ss.disk_hist.tail(MAX_FC_HISTORY)
 
     ss.tick_n += 1
-    db_save_metrics(now, ss.servers)
+    # у БД пишемо не частіше ніж раз на DB_METRICS_EVERY_S (інакше таблиця швидко росте, особливо з кількома сесіями)
+    last_db = ss.get("last_db_metrics")
+    if last_db is None or (now - last_db).total_seconds() >= DB_METRICS_EVERY_S:
+        db_save_metrics(now, ss.servers)
+        ss.last_db_metrics = now
     if ss.tick_n % 500 == 0:
         db_prune_metrics()
 
@@ -1235,6 +1284,7 @@ def detect_anomalies(z_thr: float, recent_n: int = 10, base_n: int = 60) -> pd.D
             ser = hist[srv].dropna()
             if use_diff:
                 ser = ser.diff().dropna()
+                ser = ser[ser > -5]  # різке падіння = очищення диска, а не аномалія росту
             recent, base = ser.iloc[-recent_n:], ser.iloc[-(base_n + recent_n):-recent_n]
             if len(base) < 15 or len(recent) < 3:
                 continue
@@ -1351,7 +1401,8 @@ def render_forecast() -> None:
                 min_value=0, max_value=float(max(z_thr * 2, an["|z|"].max())), format="%.1f")},
         )
     st.caption(f"Останні 10 вимірів порівнюються з базовим рівнем попередніх точок; "
-               f"|z| ≥ {z_thr} вважається аномалією. Для диска аналізується приріст між вимірами.")
+               f"|z| ≥ {z_thr} вважається аномалією. Для диска аналізується приріст між вимірами "
+               f"(різкі падіння після очищення диска ігноруються).")
 
 
 # --- розділ 12–13: апарати, журнал переключень, шари GIS, координати вузлів
@@ -1361,6 +1412,13 @@ def db_save_device(d: dict) -> None:
                 updated=d["updated"], updated_by=d["updated_by"])
     with get_engine().begin() as c:
         _upsert(c, t_swdev, "id", vals)
+
+
+@db_safe()
+def db_prune_devices(keep_nodes: list) -> None:
+    """Видаляє з БД апарати вузлів, яких більше немає (після скидання вузлів до демо)."""
+    with get_engine().begin() as c:
+        c.execute(delete(t_swdev).where(t_swdev.c.node.notin_(list(keep_nodes))))
 
 
 @db_safe(None)
@@ -1560,6 +1618,8 @@ def _log_switch(dev: dict, frm: str, to: str, operator: str, role: str, order_no
 
 
 def operate_switch(dev_id: str, target: str, operator: str, role: str, order_no: str, reason: str) -> tuple[bool, str]:
+    if not ROLES.get(role, {}).get("switch"):  # перевірка прав на рівні логіки, а не лише в UI
+        return False, "Недостатньо прав для виконання переключень."
     ss = st.session_state
     dev = ss.sw_devices.get(dev_id)
     if dev is None:
@@ -1708,15 +1768,16 @@ def render_switching(role: str) -> None:
         st.dataframe(jdf, hide_index=True, width="stretch", height=min(480, 60 + 35 * len(jdf)),
                      column_config={"Час": st.column_config.DatetimeColumn(format="DD.MM.YYYY HH:mm:ss")})
         if ROLES[role]["ack"]:
+            xdf = csv_safe(jdf)  # захист від формульної ін'єкції в Excel/CSV
             buf = BytesIO()
             with pd.ExcelWriter(buf, engine="openpyxl") as w:
-                jdf.to_excel(w, index=False, sheet_name="Журнал переключень")
+                xdf.to_excel(w, index=False, sheet_name="Журнал переключень")
             c1, c2 = st.columns(2)
             c1.download_button("📥 Експорт (Excel)", data=buf.getvalue(),
                                file_name=f"switch_journal_{now:%Y%m%d_%H%M}.xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                width="stretch", on_click=add_audit, args=("Звіт", "Експорт журналу переключень"))
-            c2.download_button("📄 Експорт (CSV)", data=jdf.to_csv(index=False).encode("utf-8-sig"),
+            c2.download_button("📄 Експорт (CSV)", data=xdf.to_csv(index=False).encode("utf-8-sig"),
                                file_name=f"switch_journal_{now:%Y%m%d_%H%M}.csv", mime="text/csv", width="stretch")
 
 
@@ -1780,21 +1841,27 @@ def normalize_geojson(obj) -> dict:
 
 
 def _kml_coords(text: str) -> list[list[float]]:
+    """Розбір <coordinates>. Допускає пробіли після ком («30.5, 50.4, 0») та порожні токени."""
     pts = []
-    for tok in (text or "").split():
+    text = re.sub(r"\s*,\s*", ",", text or "")
+    for tok in text.split():
         parts = tok.split(",")
-        if len(parts) >= 2:
+        if len(parts) >= 2 and parts[0] and parts[1]:
             pts.append([float(parts[0]), float(parts[1])])
     return pts
 
 
 def kml_to_geojson(data: bytes) -> dict:
+    # лише UTF-8: у UTF-16/32 перевірка DTD по байтах не спрацювала б
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or data[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff") \
+            or b"\x00" in data[:200]:
+        raise ValueError("Підтримується лише KML у кодуванні UTF-8.")
     low = data.lower()
     if b"<!doctype" in low or b"<!entity" in low:
         raise ValueError("DTD/ENTITY у KML заборонені з міркувань безпеки.")
     try:
-        root = ET.fromstring(data)
-    except ET.ParseError as e:
+        root = (SAFE_ET or ET).fromstring(data)
+    except Exception as e:  # ET.ParseError або виняток defusedxml
         raise ValueError(f"Некоректний XML/KML: {e}") from e
 
     def tag(el) -> str:
@@ -1897,6 +1964,13 @@ def fc_to_kml(fc: dict, doc_name: str) -> str:
             f"<name>{xml_escape(doc_name)}</name>{body}</Document></kml>")
 
 
+def fc_for_map(fc: dict) -> dict:
+    """Копія шару для folium: лише геометрія та екранована назва (захист від HTML-ін'єкції в tooltip)."""
+    return {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"name": h_escape(str(f["properties"].get("name", "")))},
+         "geometry": f["geometry"]} for f in fc["features"]]}
+
+
 def nodes_to_geojson() -> dict:
     ss = st.session_state
     return {"type": "FeatureCollection", "features": [{
@@ -1950,13 +2024,14 @@ def reset_nodes_to_demo() -> None:
                 for n, k, la, lo, p in OT_NODES]
     names = {n["name"] for n in ss.nodes}
     ss.sw_devices = {i: d for i, d in ss.sw_devices.items() if d["node"] in names}
+    db_prune_devices(sorted(names))  # прибираємо апарати видалених вузлів і з БД
 
 
 def render_gis(role: str) -> None:
     ss = st.session_state
     can = ROLES[role]["upload"]
     st.subheader("🗺️ Схеми мереж (GIS): імпорт та експорт")
-    st.caption("Підтримуються GeoJSON (.geojson/.json) та KML у системі координат WGS84. "
+    st.caption("Підтримуються GeoJSON (.geojson/.json) та KML (UTF-8) у системі координат WGS84. "
                "KMZ спершу розпакуйте. Шари відображаються також на карті вкладки «Диспетчерський хаб».")
     render_ot_map(height=520, key="gis_map")
 
@@ -2018,7 +2093,10 @@ def render_gis(role: str) -> None:
     kinds = list(GIS_KINDS)
     kind = c2.selectbox("Тип шару", kinds, index=kinds.index(detect_kind(fc)),
                         format_func=lambda k: GIS_KINDS[k], key="gis_kind")
-    if st.button("➕ Додати як шар на карту", key="gis_add_layer"):
+    already = any(L["source"] == up.name and L["geojson"] == fc for L in ss.gis_layers)
+    if already:
+        st.info("Цей файл уже додано як шар (видаліть існуючий шар, щоб додати знову).")
+    if st.button("➕ Додати як шар на карту", key="gis_add_layer", disabled=already):
         layer = {"id": datetime.now().strftime("%Y%m%d%H%M%S%f"), "name": name.strip() or up.name, "kind": kind,
                  "source": up.name, "uploaded": datetime.now(), "visible": True, "geojson": fc}
         ss.gis_layers.append(layer)
@@ -2294,9 +2372,9 @@ def render_weather(role: str) -> None:
                 folium.CircleMarker(
                     location=[n["lat"], n["lon"]], radius=11 if n["kind"].startswith("ПС") else 7, color=col, weight=2,
                     fill=True, fill_color=col, fill_opacity=0.85,
-                    tooltip=f"{n['name']} — {r['level']}",
-                    popup=folium.Popup(f"<b>{n['name']}</b><br>Ризик: {r['level']}<br>Пориви: {r['gust']:.0f} м/с<br>"
-                                       f"Tмін: {r['tmin']:.0f} °C", max_width=260),
+                    tooltip=f"{h_escape(n['name'])} — {r['level']}",
+                    popup=folium.Popup(f"<b>{h_escape(n['name'])}</b><br>Ризик: {r['level']}<br>"
+                                       f"Пориви: {r['gust']:.0f} м/с<br>Tмін: {r['tmin']:.0f} °C", max_width=260),
                 ).add_to(m)
             st_folium(m, height=400, use_container_width=True, returned_objects=[], key="wx_map")
         except ImportError:
@@ -2826,12 +2904,12 @@ def render_ot_map(height: int = 430, key: str = "ot_map") -> None:
     m = new_map(lats, lons, width_px=700 if height <= 450 else 1100, height_px=height)
 
     layers = [L for L in ss.get("gis_layers", []) if L.get("visible", True)]
-    for L in layers:  # імпортовані шари GeoJSON/KML
+    for L in layers:  # імпортовані шари GeoJSON/KML (назви екрануються: tooltip рендериться як HTML)
         color = GIS_COLOR.get(L["kind"], "#2563eb")
         try:
             folium.GeoJson(
-                L["geojson"],
-                name=L["name"],
+                fc_for_map(L["geojson"]),
+                name=h_escape(L["name"]),
                 style_function=lambda _f, c=color: {"color": c, "weight": 3, "fillColor": c, "fillOpacity": 0.12},
                 marker=folium.CircleMarker(radius=4, color=color, fill=True, fill_opacity=0.8),
                 tooltip=folium.GeoJsonTooltip(fields=["name"], labels=False),
@@ -2839,7 +2917,7 @@ def render_ot_map(height: int = 430, key: str = "ot_map") -> None:
         except Exception:
             pass
 
-    for p in pts:
+    for p in pts:  # назви вузлів можуть прийти з імпортованого файлу — екрануємо для HTML
         folium.CircleMarker(
             location=[p["lat"], p["lon"]],
             radius=11 if p["kind"].startswith("ПС") else 7,
@@ -2848,9 +2926,10 @@ def render_ot_map(height: int = 430, key: str = "ot_map") -> None:
             fill=True,
             fill_color=p["color"],
             fill_opacity=0.85,
-            tooltip=f"{p['name']} — {p['eff']}",
+            tooltip=f"{h_escape(p['name'])} — {p['eff']}",
             popup=folium.Popup(
-                f"<b>{p['name']}</b><br>{p['kind']}<br>Статус: {p['eff']}<br>Канал: {p['parent']}",
+                f"<b>{h_escape(p['name'])}</b><br>{h_escape(p['kind'])}<br>Статус: {p['eff']}"
+                f"<br>Канал: {h_escape(p['parent'])}",
                 max_width=280,
             ),
         ).add_to(m)
@@ -3166,6 +3245,8 @@ def render_docs(role: str) -> None:
 
             with t_upd:
                 editable = {d["id"]: d for d in ss.docs if d["level"] <= clear}
+                if not editable:
+                    st.info("Немає документів, доступних для оновлення.")
                 with st.form("form_upd_doc", clear_on_submit=True):
                     target = st.selectbox(
                         "Документ", list(editable),
@@ -3180,7 +3261,7 @@ def render_docs(role: str) -> None:
                     note = st.text_input("Коментар до змін")
                     up2 = st.file_uploader("Файл нової версії", type=UPLOAD_TYPES, key="upd_file")
                     submitted2 = st.form_submit_button("Оновити документ")
-                if submitted2:
+                if submitted2 and editable:
                     d = editable[target]
                     data, err = (None, "Оберіть файл.") if up2 is None else _read_upload(up2)
                     if not err and (not new_ver.strip() or new_ver.strip() == d["version"]):
@@ -3276,7 +3357,7 @@ def render_docs(role: str) -> None:
 
         buf = BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="Реєстр")
+            csv_safe(df).to_excel(writer, index=False, sheet_name="Реєстр")
         st.download_button(
             "📥 Експорт переліку в Excel", data=buf.getvalue(), file_name="registry_documents.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -3580,7 +3661,7 @@ def build_report_xlsx() -> bytes:
             # порожній DataFrame без колонок openpyxl записати не може — додаємо заглушку
             if frame.empty and len(frame.columns) == 0:
                 frame = pd.DataFrame({"Дані": ["Записів немає"]})
-            frame.to_excel(w, index=False, sheet_name=name)
+            csv_safe(frame).to_excel(w, index=False, sheet_name=name)
     return buf.getvalue()
 
 
