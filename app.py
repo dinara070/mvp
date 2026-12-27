@@ -3972,6 +3972,55 @@ def fun_weather() -> None:
     _table(sorted(rows, key=lambda r: (-r["Годин грози"], -r["Макс. пориви"])), "Немає прогнозу.")
 
 
+# ----------------------------------------------------------------------------
+# Тренажер диспетчера (навчальні ситуації, нічого не змінює в даних)
+# ----------------------------------------------------------------------------
+DRILLS = [
+    ("О 03:00 з однієї закордонної IP-адреси йде 200 невдалих входів у VPN під логіном адміністратора.",
+     ["Заблокувати IP, перевірити успішні входи й створити інцидент", "Почекати до ранку", "Перезавантажити VPN-сервер"], 0,
+     "Спершу стримати атаку й перевірити, чи не було успішного входу. Перезавантаження атаку не зупинить."),
+    ("Зник зв’язок із телемеханікою підстанції, на мнемосхемі лишилися старі дані.",
+     ["Вважати дані актуальними", "Позначити дані недостовірними й перевірити стан через персонал", "Виконати переключення наосліп"], 1,
+     "Застарілі дані не показують реальний стан обладнання."),
+    ("Вам телефонують «з техпідтримки» й терміново просять пароль.",
+     ["Назвати тимчасовий пароль", "Надіслати пароль поштою", "Нічого не повідомляти й передати випадок службі ІБ"], 2,
+     "Пароль не передають нікому. Дзвінок варто зафіксувати."),
+    ("Диск сервера бази даних заповнений на 96%, бекап запускається за годину.",
+     ["Видалити перші-ліпші великі файли", "Звільнити місце за регламентом і попередити відповідального", "Вимкнути бекапи назавжди"], 1,
+     "Видалення навмання чи відмова від бекапів створюють більшу проблему."),
+]
+
+
+def render_drill() -> None:
+    ss = st.session_state
+    ss.setdefault("drill_i", 0)
+    ss.setdefault("drill_score", 0)
+    if ss.drill_i >= len(DRILLS):
+        st.success(f"Тренування завершено: {ss.drill_score} з {len(DRILLS)}")
+        if st.button("Пройти ще раз", key="drill_reset"):
+            ss.drill_i, ss.drill_score = 0, 0
+            st.rerun()
+        return
+    text, options, right, why = DRILLS[ss.drill_i]
+    st.progress(ss.drill_i / len(DRILLS), f"Ситуація {ss.drill_i + 1} з {len(DRILLS)}")
+    st.markdown(f"**{text}**")
+    pick = st.radio("Ваші дії", options, index=None, key=f"drill_pick_{ss.drill_i}")
+    done = ss.get("drill_done", False)
+    if st.button("Відповісти", disabled=pick is None or done, key="drill_ok"):
+        ss.drill_done = True
+        ss.drill_score += options.index(pick) == right
+        st.rerun()
+    if done:
+        if options.index(pick) == right:
+            st.success("Правильно. " + why)
+        else:
+            st.error(f"Краще так: {options[right]}. {why}")
+        if st.button("Далі", key="drill_next"):
+            ss.drill_i += 1
+            ss.drill_done = False
+            st.rerun()
+
+
 def main() -> None:
     init_state()
     st.markdown(CSS, unsafe_allow_html=True)
@@ -4040,6 +4089,9 @@ def main() -> None:
 
     header_live()
     st.divider()
+
+    with st.expander("🎯 Тренажер диспетчера: перевірте свою реакцію"):
+        render_drill()
 
     (tab_sec, tab_infra, tab_ot, tab_api, tab_docs,
      tab_inc, tab_assets, tab_rep, tab_notif, tab_sw, tab_gis, tab_wx) = st.tabs(
