@@ -4097,6 +4097,75 @@ def render_command(role: str) -> None:
             _table([{"Де": k, "Знайдено": v} for k, v in pool if q in v.lower()], "Нічого не знайдено.")
 
 
+# ----------------------------------------------------------------------------
+# Аналітика розділів
+# ----------------------------------------------------------------------------
+def section_data(tab: str, role: str) -> tuple[list, str, str | None]:
+    """Повертає (рядки, поле групування, числове поле для середнього або None)."""
+    ss = st.session_state
+    pick = lambda items, **f: [{k: x[v] for k, v in f.items()} for x in items]
+    if tab == "sec":
+        return ss.logs[["time", "user", "ip", "country", "system", "result"]].to_dict("records"), "country", None
+    if tab == "infra":
+        return [{"Сервер": n, "Метрика": k.upper(), "Значення, %": round(m[k], 1)}
+                for n, m in ss.servers.items() for k in ("cpu", "ram", "disk")], "Сервер", "Значення, %"
+    if tab == "ot":
+        return pick(ss.alerts, Час="time", Джерело="source", Критичність="severity", Текст="message"), "Джерело", None
+    if tab == "api":
+        return [{"Шлюз": n, "RPS": round(g["rps"]), "p95, мс": round(g["p95"]), "Помилки, %": round(g["err"], 2)}
+                for n, g in ss.gateways.items()], "Шлюз", "p95, мс"
+    if tab == "docs":
+        docs = [d for d in ss.docs if d["level"] <= ROLES[role]["clear"]]
+        return pick(docs, ID="id", Назва="title", Категорія="category", Власник="owner"), "Категорія", None
+    if tab == "inc":
+        return pick(ss.incidents, ID="id", Назва="title", Критичність="severity", Статус="status"), "Статус", None
+    if tab == "assets":
+        return pick(ss.assets, Актив="name", Тип="kind", ОС="os", Вразливості="vuln_high"), "Тип", "Вразливості"
+    if tab == "rep":
+        return [{"Система": n, "Uptime, %": round(v["uptime"], 3), "Стан": v["status"]}
+                for n, v in ss.services.items()], "Система", "Uptime, %"
+    if tab == "notif":
+        return pick(ss.alerts, Час="time", Статус="status", Критичність="severity", Текст="message"), "Статус", None
+    if tab == "sw":
+        return pick(ss.sw_log, Час="ts", Вузол="node", Апарат="device", Стан="to_state", Виконавець="operator"), "Вузол", None
+    if tab == "gis":
+        return pick(ss.nodes, Вузол="name", Тип="kind", Живиться_від="parent"), "Тип", None
+    if tab == "wx":
+        return [{"Вузол": n, "Час": r.time, "Пориви": round(float(r.gust), 1), "Опади": float(r.precip)}
+                for n, df in get_weather()[0].items() for r in df.head(24).itertuples()], "Вузол", "Пориви"
+    return ss.get("jobs", []), "Бригада", None
+
+
+def deep(tab: str, role: str) -> None:
+    with st.expander("📊 Аналітика та експорт"):
+        rows, group, value = section_data(tab, role)
+        if not rows:
+            st.info("Даних ще немає. Вони з’являться після перших дій у цьому розділі.")
+            return
+        df = pd.DataFrame(rows)
+        c1, c2 = st.columns(2)
+        q = c1.text_input("Фільтр за текстом", key=f"a_q_{tab}").strip().lower()
+        chosen = c2.multiselect(f"Показати лише: {group}", sorted(df[group].astype(str).unique()), key=f"a_g_{tab}")
+        if q:
+            df = df[df.astype(str).apply(lambda r: q in " ".join(r).lower(), axis=1)]
+        if chosen:
+            df = df[df[group].astype(str).isin(chosen)]
+        if df.empty:
+            st.info("За цими фільтрами нічого немає.")
+            return
+        g = df.groupby(group)
+        summary = g[value].mean().round(2) if value else g.size()
+        label = f"Середнє ({value})" if value else "Кількість"
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Записів", len(df))
+        m2.metric("Груп", len(summary))
+        m3.metric(f"Найбільше ({label.lower()})", str(summary.idxmax()))
+        st.bar_chart(summary.rename(label), color="#0B6E75")
+        st.dataframe(df, width="stretch", hide_index=True)
+        st.download_button("Завантажити CSV", csv_safe(df).to_csv(index=False).encode("utf-8-sig"),
+                           f"{tab}.csv", "text/csv", key=f"a_d_{tab}")
+
+
 def main() -> None:
     init_state()
     st.markdown(CSS, unsafe_allow_html=True)
@@ -4190,6 +4259,7 @@ def main() -> None:
 
     with tab_cmd:
         render_command(role)
+        deep("cmd", role)
 
     with tab_sec:
         @st.fragment(run_every=run_every)
@@ -4197,6 +4267,7 @@ def main() -> None:
             render_security(window_min, threshold)
             extra_security(window_min, threshold)
             fun_security()
+            deep("sec", role)
 
         sec_live()
 
@@ -4206,6 +4277,7 @@ def main() -> None:
             render_infrastructure()
             extra_infra()
             fun_infra()
+            deep("infra", role)
 
         infra_live()
 
@@ -4215,6 +4287,7 @@ def main() -> None:
             render_ot(role)
             extra_ot()
             fun_ot(role)
+            deep("ot", role)
 
         ot_live()
 
@@ -4224,6 +4297,7 @@ def main() -> None:
             render_api(role)
             extra_api()
             fun_api()
+            deep("api", role)
 
         api_live()
 
@@ -4232,41 +4306,49 @@ def main() -> None:
         render_docs(role)
         extra_docs(role)
         fun_docs(role)
+        deep("docs", role)
 
     with tab_inc:
         render_incidents(role)
         extra_incidents()
         fun_incidents(role)
+        deep("inc", role)
 
     with tab_assets:
         render_assets(role)
         extra_assets()
         fun_assets()
+        deep("assets", role)
 
     with tab_rep:
         render_reports(role)
         extra_reports()
         fun_reports()
+        deep("rep", role)
 
     with tab_notif:
         render_notifications(role)
         extra_notifications()
         fun_notifications(role)
+        deep("notif", role)
 
     with tab_sw:
         render_switching(role)
         extra_switching()
         fun_switching()
+        deep("sw", role)
 
     with tab_gis:
         render_gis(role)
         extra_gis()
         fun_gis()
+        deep("gis", role)
 
     with tab_wx:
         render_weather(role)
         extra_weather()
         fun_weather()
+        deep("wx", role)
 
 
 if __name__ == "__main__":
