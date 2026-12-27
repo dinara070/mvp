@@ -3828,6 +3828,150 @@ def extra_weather() -> None:
     _table(rows, "Немає прогнозу.")
 
 
+# ----------------------------------------------------------------------------
+# Інтерактивні функції розділів
+# ----------------------------------------------------------------------------
+def fun_security() -> None:
+    st.subheader("Досьє користувача")
+    df = st.session_state.logs
+    user = st.selectbox("Користувач", sorted(df["user"].unique()), key="y_user")
+    d = df[df["user"] == user]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Спроб входу", len(d))
+    c2.metric("Невдалих", int((d["result"] == "Невдало").sum()))
+    c3.metric("Різних міст", d["city"].nunique())
+    _table(d.tail(8)[["time", "city", "ip", "system", "result"]].to_dict("records"), "Входів немає.")
+
+
+def fun_infra() -> None:
+    st.subheader("Що буде, якщо почистити диск")
+    servers = st.session_state.servers
+    name = st.selectbox("Сервер", list(servers), key="y_srv")
+    freed = st.slider("Звільнити, % обсягу", 0, 50, 10, key="y_free")
+    m = servers[name]
+    disk = max(m["disk"] - freed, 0)
+    hours = (100 - disk) / max(m["disk_rate"], 0.01)
+    st.metric("До повного заповнення, год", f"{hours:.0f}",
+              delta=f"+{(m['disk'] - disk) / max(m['disk_rate'], 0.01):.0f} год")
+    st.caption("Розрахунок за демонстраційною швидкістю росту диска.")
+
+
+def fun_ot(role: str) -> None:
+    st.subheader("Масове підтвердження сповіщень")
+    sev = st.selectbox("Критичність", SEVERITIES, index=2, key="y_sev")
+    new = [a for a in st.session_state.alerts if a["status"] == "Нова" and a["severity"] == sev]
+    sure = st.checkbox(f"Я переглянув нові сповіщення цього рівня ({len(new)})", key="y_sure")
+    if st.button("Підтвердити всі", disabled=not (sure and new and ROLES[role]["ack"]), key="y_ack"):
+        for a in new:
+            a["status"], a["by"] = "Підтверджено", role
+        add_audit("Сповіщення", f"Масово підтверджено: {len(new)} ({sev})")
+        st.success(f"Підтверджено: {len(new)}")
+
+
+def fun_api() -> None:
+    st.subheader("Симулятор пікового навантаження")
+    k = st.slider("Множник поточного трафіку", 1.0, 10.0, 2.0, 0.5, key="y_load")
+    rows = [{"Шлюз": n, "Очікуваний RPS": round(g["rps"] * k), "Ліміт": g["limit"],
+             "Прогноз": "🔴 перевищить ліміт" if g["rps"] * k > g["limit"] else "🟢 витримає"}
+            for n, g in st.session_state.gateways.items() if g["enabled"]]
+    _table(rows, "Усі шлюзи вимкнені.")
+
+
+def fun_docs(role: str) -> None:
+    st.subheader("Перевірка справжності файлу")
+    f = st.file_uploader("Файл для звірки з реєстром", key="y_file")
+    if f:
+        sha = hashlib.sha256(f.getvalue()).hexdigest()[:16]
+        hit = [d for d in st.session_state.docs if d["sha"] == sha and d["level"] <= ROLES[role]["clear"]]
+        if hit:
+            st.success(f"Збігається з {hit[0]['id']}: {hit[0]['title']}, версія {hit[0]['version']}")
+        else:
+            st.warning("Серед доступних вам чинних версій такого файлу немає.")
+
+
+def fun_incidents(role: str) -> None:
+    st.subheader("Нотатки та звіт по інциденту")
+    incs = {f"{i['id']}: {i['title']}": i for i in st.session_state.incidents}
+    if not incs:
+        st.info("Спочатку створіть інцидент.")
+        return
+    inc = incs[st.selectbox("Інцидент", list(incs), key="y_inc")]
+    note = st.text_input("Нотатка в таймлайн", key="y_note")
+    if st.button("Додати нотатку", disabled=not ROLES[role]["ack"], key="y_add") and note.strip():
+        inc["timeline"].append((datetime.now(), role, note.strip()))
+        db_save_incident(inc)
+        add_audit("Інцидент", f"Нотатка до {inc['id']}")
+        st.success("Нотатку додано.")
+    lines = [f"{inc['id']}: {inc['title']}", f"Критичність: {inc['severity']}", f"Статус: {inc['status']}", ""]
+    lines += [f"{t:%d.%m %H:%M} {who}: {text}" for t, who, text in inc["timeline"]]
+    st.download_button("Завантажити звіт", "\n".join(lines), f"{inc['id']}.txt", key="y_rep")
+
+
+def fun_assets() -> None:
+    st.subheader("Скільки днів лишилось сертифікатам")
+    df = pd.DataFrame([{"Актив": a["name"], "Днів": (a["cert_exp"] - datetime.now()).days}
+                       for a in st.session_state.assets]).sort_values("Днів")
+    st.bar_chart(df, x="Актив", y="Днів", horizontal=True, color="#0B6E75")
+    st.caption("Від’ємне значення означає, що сертифікат уже прострочений.")
+
+
+def fun_reports() -> None:
+    st.subheader("Звідки надходять сповіщення")
+    alerts = st.session_state.alerts
+    if not alerts:
+        st.info("Сповіщень ще немає.")
+        return
+    df = pd.DataFrame(alerts)
+    st.bar_chart(pd.crosstab(df["source"], df["severity"]))
+
+
+def fun_notifications(role: str) -> None:
+    st.subheader("Створити сповіщення вручну")
+    with st.form("y_form", clear_on_submit=True):
+        text = st.text_input("Що сталося")
+        sev = st.selectbox("Критичність сповіщення", SEVERITIES, index=1)
+        if st.form_submit_button("Створити сповіщення", disabled=not ROLES[role]["ack"]) and text.strip():
+            add_alert("Оператор", sev, text.strip())
+            add_audit("Сповіщення", f"Створено вручну: {text.strip()}")
+            st.success("Сповіщення створено.")
+
+
+def fun_switching() -> None:
+    st.subheader("Пошук у журналі за нарядом, вузлом або виконавцем")
+    q = st.text_input("Запит", key="y_q").strip().lower()
+    if q:
+        rows = [e for e in st.session_state.sw_log
+                if q in f"{e['order_no']} {e['node']} {e['operator']}".lower()]
+        _table(journal_df(rows).to_dict("records") if rows else [], "Нічого не знайдено.")
+
+
+def fun_gis() -> None:
+    st.subheader("Куди бригаді найближче")
+    nodes = {n["name"]: n for n in st.session_state.nodes}
+    start = nodes[st.selectbox("Бригада зараз біля", list(nodes), key="y_brig")]
+    speed = st.slider("Середня швидкість, км/год", 20, 100, 50, 5, key="y_speed")
+    rows = []
+    for name, n in nodes.items():
+        la1, lo1, la2, lo2 = np.radians([start["lat"], start["lon"], n["lat"], n["lon"]])
+        h = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+        km = 12742 * np.arcsin(np.sqrt(h))
+        if name != start["name"]:
+            rows.append({"Вузол": name, "Км по прямій": round(km, 1), "Орієнтовно хв": round(km / speed * 60)})
+    _table(sorted(rows, key=lambda r: r["Км по прямій"]), "Інших вузлів немає.")
+
+
+def fun_weather() -> None:
+    st.subheader("Рейтинг вузлів за погодним ризиком на добу")
+    rows = []
+    for name, df in get_weather()[0].items():
+        d = df.head(24)
+        if len(d):
+            rows.append({"Вузол": name, "Макс. пориви": round(float(d["gust"].max()), 1),
+                         "Опади разом": round(float(d["precip"].sum()), 1),
+                         "Годин грози": int((d["code"] >= 95).sum())})
+    _table(sorted(rows, key=lambda r: (-r["Годин грози"], -r["Макс. пориви"])), "Немає прогнозу.")
+
+
 def main() -> None:
     init_state()
     st.markdown(CSS, unsafe_allow_html=True)
@@ -3920,6 +4064,7 @@ def main() -> None:
         def sec_live() -> None:
             render_security(window_min, threshold)
             extra_security(window_min, threshold)
+            fun_security()
 
         sec_live()
 
@@ -3928,6 +4073,7 @@ def main() -> None:
         def infra_live() -> None:
             render_infrastructure()
             extra_infra()
+            fun_infra()
 
         infra_live()
 
@@ -3936,6 +4082,7 @@ def main() -> None:
         def ot_live() -> None:
             render_ot(role)
             extra_ot()
+            fun_ot(role)
 
         ot_live()
 
@@ -3944,6 +4091,7 @@ def main() -> None:
         def api_live() -> None:
             render_api(role)
             extra_api()
+            fun_api()
 
         api_live()
 
@@ -3951,34 +4099,42 @@ def main() -> None:
     with tab_docs:
         render_docs(role)
         extra_docs(role)
+        fun_docs(role)
 
     with tab_inc:
         render_incidents(role)
         extra_incidents()
+        fun_incidents(role)
 
     with tab_assets:
         render_assets(role)
         extra_assets()
+        fun_assets()
 
     with tab_rep:
         render_reports(role)
         extra_reports()
+        fun_reports()
 
     with tab_notif:
         render_notifications(role)
         extra_notifications()
+        fun_notifications(role)
 
     with tab_sw:
         render_switching(role)
         extra_switching()
+        fun_switching()
 
     with tab_gis:
         render_gis(role)
         extra_gis()
+        fun_gis()
 
     with tab_wx:
         render_weather(role)
         extra_weather()
+        fun_weather()
 
 
 if __name__ == "__main__":
