@@ -14,7 +14,7 @@
   12. Оперативний журнал переключень (стан комутаційних апаратів, блокування, хто/коли/за яким нарядом)
   13. GIS: імпорт/експорт схем мереж (GeoJSON, KML) замість демо-координат
   14. Метеомоніторинг підстанцій (вітер, ожеледь, грози) із прив'язкою до алертів
-  15. Темна / світла тема з перемикачем (CSS-тема, графіки Plotly, тайли карт; зберігається в URL ?theme=)
+  15. Світла тема та огляди-помічники в кожному розділі
 
 Запуск:
     pip install -U "streamlit>=1.50" pandas numpy plotly openpyxl sqlalchemy folium streamlit-folium
@@ -606,8 +606,16 @@ def analyze_security(df: pd.DataFrame, window_min: int, threshold: int):
 # ----------------------------------------------------------------------------
 CSS = """
 <style>
-.svc-card {border-radius: 14px; padding: 16px 18px; border: 1px solid rgba(128,128,128,.25);
-           background: rgba(128,128,128,.07); height: 100%;}
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;700&display=swap');
+.stApp, .stApp h1, .stApp h2, .stApp h3, .stApp p, .stApp label, .stApp button p {font-family:'IBM Plex Sans',sans-serif;}
+.stApp h1 {font-size:1.9rem; color:#132A3A; border-bottom:4px solid #0B6E75; padding-bottom:.6rem;}
+[data-testid="stMetric"] {background:#fff; border:1px solid #D5E0E4; border-left:4px solid #0B6E75;
+    border-radius:6px; padding:10px 14px;}
+[data-baseweb="tab-list"] {flex-wrap:wrap; gap:4px;}
+[data-baseweb="tab-list"] button {background:#E8EFF1; border-radius:6px 6px 0 0; padding:4px 12px;}
+[data-baseweb="tab-list"] button[aria-selected="true"] {background:#fff; box-shadow:inset 0 3px #0B6E75;}
+.svc-card {border-radius: 8px; padding: 16px 18px; border: 1px solid #D5E0E4;
+           background: #fff; height: 100%;}
 .svc-title {font-size: 0.95rem; opacity: .8; margin-bottom: 6px;}
 .svc-status {font-size: 1.35rem; font-weight: 700;}
 .svc-meta {font-size: .8rem; opacity: .7; margin-top: 6px;}
@@ -2409,101 +2417,8 @@ def render_weather(role: str) -> None:
                "Пороги в assess_weather() варто узгодити з нормативами ваших ліній (типи опор, ожеледне навантаження).")
 
 
-# ----------------------------------------------------------------------------
-# Розділ 15: Тема оформлення (темна / світла)
-# ----------------------------------------------------------------------------
-DEFAULT_DARK = True  # для оперативного центру за замовчуванням темна; змініть на False для світлої
-
-THEME_VARS = {
-    True: {"bg": "#0e1117", "bg2": "#161b26", "card": "#1a2030", "fg": "#e6e9ef", "muted": "#9aa4b2",
-           "border": "#2b3445", "input": "#1b2231", "code": "#141a26"},
-    False: {"bg": "#ffffff", "bg2": "#f3f5f9", "card": "#f8f9fc", "fg": "#1f2937", "muted": "#6b7280",
-            "border": "#d5dbe5", "input": "#ffffff", "code": "#f3f4f6"},
-}
-
-
-def init_theme() -> None:
-    """Початкове значення теми: ?theme=dark|light в URL, інакше DEFAULT_DARK."""
-    ss = st.session_state
-    if "dark_theme" not in ss:
-        qp = st.query_params.get("theme")
-        ss.dark_theme = (qp == "dark") if qp in ("dark", "light") else DEFAULT_DARK
-
-
-def persist_theme() -> None:
-    st.query_params["theme"] = "dark" if st.session_state.get("dark_theme", DEFAULT_DARK) else "light"
-
-
-def is_dark() -> bool:
-    return bool(st.session_state.get("dark_theme", DEFAULT_DARK))
-
-
-def actual_theme() -> str | None:
-    """Тема, яку реально малює Streamlit (потрібна для полотняних таблиць). None — невідомо."""
-    try:
-        base = st.get_option("theme.base")
-        if base in ("light", "dark"):
-            return base
-    except Exception:
-        pass
-    try:
-        t = st.context.theme.type
-        return t if t in ("light", "dark") else None
-    except Exception:
-        return None
-
-
-def theme_css() -> str:
-    dark = is_dark()
-    v = THEME_VARS[dark]
-    # st.dataframe малюється на canvas за темою Streamlit: якщо вона відрізняється від обраної — інвертуємо
-    grid = '[data-testid="stDataFrame"], [data-testid="stDataFrameResizable"]'
-    flt = "filter: invert(0.92) hue-rotate(180deg);"
-    actual = actual_theme()
-    if actual is None:  # тему не визначено — орієнтуємось на системну (prefers-color-scheme)
-        other = "light" if dark else "dark"
-        grid_rule = f"@media (prefers-color-scheme: {other}) {{ {grid} {{ {flt} }} }}"
-    elif (actual == "dark") != dark:
-        grid_rule = f"{grid} {{ {flt} }}"
-    else:
-        grid_rule = ""
-    return f"""
-<style>
-:root {{ color-scheme: {'dark' if dark else 'light'}; }}
-.stApp, [data-testid="stAppViewContainer"] {{ background: {v['bg']}; color: {v['fg']}; }}
-[data-testid="stHeader"] {{ background: {v['bg']}; }}
-[data-testid="stHeader"] *, [data-testid="stToolbar"] * {{ color: {v['fg']}; }}
-[data-testid="stSidebar"], [data-testid="stSidebar"] > div {{ background: {v['bg2']}; }}
-.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp p, .stApp label, .stApp li,
-.stApp [data-testid="stMarkdownContainer"], .stApp [data-testid="stMetricValue"],
-.stApp [data-testid="stMetricLabel"], .stApp [data-testid="stWidgetLabel"] * {{ color: {v['fg']}; }}
-.stApp [data-testid="stCaptionContainer"], .stApp [data-testid="stCaptionContainer"] * {{ color: {v['muted']}; }}
-.stApp hr {{ border-color: {v['border']}; }}
-.stApp input, .stApp textarea, .stApp [data-baseweb="select"] > div, .stApp [data-baseweb="input"] > div,
-.stApp [data-baseweb="textarea"] > div {{ background: {v['input']}; color: {v['fg']}; border-color: {v['border']}; }}
-.stApp [data-baseweb="select"] *, .stApp [data-baseweb="input"] * {{ color: {v['fg']}; }}
-[data-baseweb="popover"] > div, [data-baseweb="menu"], [data-baseweb="popover"] ul {{ background: {v['bg2']}; }}
-[data-baseweb="menu"] li, [data-baseweb="popover"] li, [role="option"] {{ color: {v['fg']}; }}
-.stApp .stButton > button, .stApp .stDownloadButton > button, .stApp [data-testid^="stBaseButton-secondary"] {{
-    background: {v['card']}; color: {v['fg']}; border: 1px solid {v['border']}; }}
-.stApp .stButton > button:hover, .stApp .stDownloadButton > button:hover {{ border-color: #3b82f6; }}
-.stApp [data-baseweb="tab-list"] button, .stApp [data-baseweb="tab-list"] button * {{ color: {v['fg']}; }}
-.stApp [data-baseweb="tab-border"] {{ background: {v['border']}; }}
-.stApp [data-testid="stExpander"] {{ background: {v['card']}; border-color: {v['border']}; }}
-.stApp [data-testid="stExpander"] summary, .stApp [data-testid="stExpander"] summary * {{ color: {v['fg']}; }}
-.stApp [data-testid="stForm"] {{ border-color: {v['border']}; }}
-.stApp [data-testid="stFileUploaderDropzone"] {{ background: {v['input']}; border-color: {v['border']}; }}
-.stApp [data-testid="stFileUploaderDropzone"] * {{ color: {v['fg']}; }}
-.stApp [data-testid="stCode"] pre, .stApp pre {{ background: {v['code']}; color: {v['fg']}; }}
-.stApp [data-testid="stAlert"] * {{ color: {v['fg']}; }}
-.stApp .svc-card {{ background: {v['card']}; border-color: {v['border']}; }}
-{grid_rule}
-</style>
-"""
-
-
 def map_tiles() -> dict:
-    """Фонові тайли: стандартні OpenStreetMap (без API-ключа). Темна тема — CSS-фільтр у new_map()."""
+    """Фонові тайли: стандартні OpenStreetMap (без API-ключа)."""
     return {
         "tiles": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
         "attr": "&copy; OpenStreetMap contributors",
@@ -2526,10 +2441,6 @@ def new_map(lats: list[float], lons: list[float], width_px: int = 700, height_px
     zoom = int(np.clip(np.floor(min(z_lon, z_lat) + 0.15), 3, 14))
     m = folium.Map(location=[lat_c, lon_c], zoom_start=zoom, control_scale=True, **map_tiles())
 
-    css = ".leaflet-container{background:%s;}" % ("#1b1f27" if is_dark() else "#e5e7eb")
-    if is_dark():  # затемнення растрових тайлів
-        css += ".leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.88);}"
-    m.get_root().header.add_child(folium.Element(f"<style>{css}</style>"))
     # якщо карту відрисовано у прихованій вкладці — перерахувати розмір, коли вона стане видимою
     js = ("window.addEventListener('load',function(){var mp=window['%s'];if(!mp)return;"
           "setTimeout(function(){mp.invalidateSize();},200);"
@@ -2541,7 +2452,7 @@ def new_map(lats: list[float], lons: list[float], width_px: int = 700, height_px
 
 def plotly_chart(fig, **kwargs) -> None:
     """st.plotly_chart із шаблоном поточної теми (theme=None, щоб Streamlit не перебивав кольори)."""
-    fig.update_layout(template="plotly_dark" if is_dark() else "plotly_white")
+    fig.update_layout(template="plotly_white")
     kwargs.setdefault("theme", None)
     st.plotly_chart(fig, **kwargs)
 
@@ -3781,16 +3692,149 @@ def render_notifications(role: str) -> None:
 # ----------------------------------------------------------------------------
 # Головна програма
 # ----------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Помічники розділів
+# ----------------------------------------------------------------------------
+def _table(rows: list, empty: str, **kw) -> None:
+    if rows:
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True, **kw)
+    else:
+        st.info(empty)
+
+
+def extra_security(window_min: int, threshold: int) -> None:
+    st.subheader("Кандидати на блокування")
+    df = st.session_state.logs
+    df = df[(df["time"] >= datetime.now() - timedelta(minutes=window_min)) & (df["result"] == "Невдало")]
+    top = df.groupby(["ip", "country"]).size().reset_index(name="Невдалих спроб")
+    top = top[top["Невдалих спроб"] > threshold].sort_values("Невдалих спроб", ascending=False)
+    _table(top.to_dict("records"), "Жодна IP-адреса не перевищила поріг.")
+    if not top.empty:
+        st.download_button("Завантажити список IP (CSV)", csv_safe(top).to_csv(index=False),
+                           "blocklist.csv", key="x_block")
+
+
+def extra_infra() -> None:
+    st.subheader("Оцінка здоров’я серверів")
+    rows = [{"Сервер": n, "Оцінка": int(100 - max(m["cpu"], m["ram"], m["disk"]))}
+            for n, m in st.session_state.servers.items()]
+    _table(sorted(rows, key=lambda r: r["Оцінка"]), "Немає серверів.", column_config={
+        "Оцінка": st.column_config.ProgressColumn("Запас ресурсу, %", min_value=0, max_value=100, format="%d")})
+
+
+def extra_ot() -> None:
+    ss = st.session_state
+    lines = [f"Передача зміни, {datetime.now():%d.%m.%Y %H:%M}", "", "Канали з проблемами:"]
+    lines += [f"- {n}: {o['status']}" for n, o in ss.ot.items() if o["status"] != STATUS_OK] or ["- немає"]
+    lines += ["", "Невирішені сповіщення (останні 15):"]
+    lines += [f"- [{a['severity']}] {a['source']}: {a['message']}"
+              for a in ss.alerts if a["status"] != "Вирішено"][-15:] or ["- немає"]
+    lines += ["", "Останні переключення:"]
+    lines += [f"- {e['ts']:%d.%m %H:%M} {e['node']} {e['device']}: {e['to_state']}"
+              for e in ss.sw_log[-5:]] or ["- немає"]
+    st.download_button("Завантажити звіт передачі зміни", "\n".join(lines), "shift.txt", key="x_shift")
+
+
+def extra_api() -> None:
+    st.subheader("Ключі, які пора змінити (понад 90 днів)")
+    rows = [{"Шлюз": n, "Днів від ротації": (datetime.now() - g["key_rotated"]).days}
+            for n, g in st.session_state.gateways.items()
+            if (datetime.now() - g["key_rotated"]).days > 90]
+    _table(rows, "Усі ключі свіжі.")
+
+
+def extra_docs(role: str) -> None:
+    st.subheader("Документи на перегляд (не оновлювались понад 180 днів)")
+    rows = [{"ID": d["id"], "Назва": d["title"], "Власник": d["owner"],
+             "Днів": (datetime.now() - d["updated"]).days}
+            for d in st.session_state.docs
+            if d["level"] <= ROLES[role]["clear"] and (datetime.now() - d["updated"]).days > 180]
+    _table(rows, "Прострочених документів немає.")
+
+
+def extra_incidents() -> None:
+    st.subheader("Вік відкритих інцидентів")
+    rows = [{"ID": i["id"], "Назва": i["title"], "Критичність": i["severity"],
+             "Годин відкрито": round((datetime.now() - i["created"]).total_seconds() / 3600, 1),
+             "Виконано кроків": f"{sum(i['steps'].values())}/{len(i['steps'])}"}
+            for i in st.session_state.incidents if i["status"] != "Закрито"]
+    _table(rows, "Відкритих інцидентів немає.")
+
+
+def extra_assets() -> None:
+    st.subheader("Черга оновлень: що патчити першим")
+    rows = [{"Актив": a["name"],
+             "Пріоритет": a["crit"] * (a["vuln_crit"] * 10 + a["vuln_high"] * 3 + (datetime.now() - a["patched"]).days // 30),
+             "Критичних вразливостей": a["vuln_crit"], "Днів без патчів": (datetime.now() - a["patched"]).days}
+            for a in st.session_state.assets]
+    _table(sorted(rows, key=lambda r: -r["Пріоритет"])[:5], "Активів немає.")
+
+
+def extra_reports() -> None:
+    st.subheader("Калькулятор SLA")
+    c1, c2 = st.columns(2)
+    target = c1.number_input("Цільовий Uptime, %", 90.0, 99.999, 99.9, 0.1, format="%.3f", key="x_sla")
+    down = c2.number_input("Простій за 30 днів, хв", 0.0, 43200.0, 0.0, 5.0, key="x_down")
+    budget = 43200 * (1 - target / 100)
+    st.metric("Залишок допустимого простою, хв", f"{budget - down:.1f}",
+              delta="SLA виконується" if down <= budget else "SLA порушено",
+              delta_color="normal" if down <= budget else "inverse")
+
+
+def extra_notifications() -> None:
+    st.subheader("Зведення для месенджера")
+    active = [a for a in st.session_state.alerts if a["status"] != "Вирішено"]
+    text = f"Стан на {datetime.now():%d.%m %H:%M}\n" + "\n".join(
+        f"{SEV_ICON[s]} {s}: {sum(a['severity'] == s for a in active)}" for s in SEVERITIES)
+    st.code(text, language=None)
+
+
+def extra_switching() -> None:
+    st.subheader("Апарати по вузлах")
+    rows = {}
+    for d in st.session_state.sw_devices.values():
+        r = rows.setdefault(d["node"], {"Вузол": d["node"], "Увімкнено": 0, "Вимкнено": 0, "Заземлень": 0})
+        if d["kind"] == "Заземлювач":
+            r["Заземлень"] += d["state"] == SW_ON
+        else:
+            r[d["state"]] += 1
+    _table(list(rows.values()), "Апаратів немає.")
+
+
+def extra_gis() -> None:
+    st.subheader("Відстань між вузлами")
+    nodes = {n["name"]: n for n in st.session_state.nodes}
+    if len(nodes) < 2:
+        return
+    c1, c2 = st.columns(2)
+    p = nodes[c1.selectbox("Звідки", list(nodes), key="x_from")]
+    q = nodes[c2.selectbox("Куди", list(nodes), index=1, key="x_to")]
+    la1, lo1, la2, lo2 = np.radians([p["lat"], p["lon"], q["lat"], q["lon"]])
+    h = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+    st.metric("По прямій, км", f"{12742 * np.arcsin(np.sqrt(h)):.1f}")
+
+
+def extra_weather() -> None:
+    st.subheader("Чи можна планувати роботи на висоті")
+    limit = st.slider("Допустимі пориви вітру (задайте за вашою інструкцією)", 5, 25, 12, key="x_gust",
+                      help="У тих самих одиницях, що й на графіку прогнозу. Грози враховуються окремо.")
+    data = get_weather()[0]
+    rows = []
+    for name, df in data.items():
+        d = df.head(24)
+        ok = d[(d["gust"] <= limit) & (d["code"] < 95)]
+        rows.append({"Вузол": name, "Придатних годин із 24": len(ok),
+                     "Перша придатна": f"{ok['time'].iloc[0]:%d.%m %H:%M}" if len(ok) else "немає"})
+    _table(rows, "Немає прогнозу.")
+
+
 def main() -> None:
     init_state()
-    init_theme()
-    st.markdown(CSS + theme_css(), unsafe_allow_html=True)
+    st.markdown(CSS, unsafe_allow_html=True)
 
     # --- Бічна панель
     with st.sidebar:
         st.header("⚙️ Налаштування")
-        st.toggle("🌙 Темна тема", key="dark_theme", on_change=persist_theme,
-                  help="Перемикає вигляд інтерфейсу, графіків і карт. Вибір зберігається в адресі (?theme=dark|light).")
         auto = st.toggle("Автооновлення (реальний час)", value=True)
         interval = st.slider("Інтервал оновлення, с", 2, 30, 5, disabled=not auto)
         window_min = st.select_slider(
@@ -3875,6 +3919,7 @@ def main() -> None:
         @st.fragment(run_every=run_every)
         def sec_live() -> None:
             render_security(window_min, threshold)
+            extra_security(window_min, threshold)
 
         sec_live()
 
@@ -3882,6 +3927,7 @@ def main() -> None:
         @st.fragment(run_every=run_every)
         def infra_live() -> None:
             render_infrastructure()
+            extra_infra()
 
         infra_live()
 
@@ -3889,6 +3935,7 @@ def main() -> None:
         @st.fragment(run_every=run_every)
         def ot_live() -> None:
             render_ot(role)
+            extra_ot()
 
         ot_live()
 
@@ -3896,33 +3943,42 @@ def main() -> None:
         @st.fragment(run_every=run_every)
         def api_live() -> None:
             render_api(role)
+            extra_api()
 
         api_live()
 
     # Наступні вкладки — без автооновлення, щоб не збивати форми, чекбокси та завантаження
     with tab_docs:
         render_docs(role)
+        extra_docs(role)
 
     with tab_inc:
         render_incidents(role)
+        extra_incidents()
 
     with tab_assets:
         render_assets(role)
+        extra_assets()
 
     with tab_rep:
         render_reports(role)
+        extra_reports()
 
     with tab_notif:
         render_notifications(role)
+        extra_notifications()
 
     with tab_sw:
         render_switching(role)
+        extra_switching()
 
     with tab_gis:
         render_gis(role)
+        extra_gis()
 
     with tab_wx:
         render_weather(role)
+        extra_weather()
 
 
 if __name__ == "__main__":
