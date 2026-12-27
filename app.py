@@ -4021,6 +4021,82 @@ def render_drill() -> None:
             st.rerun()
 
 
+# ----------------------------------------------------------------------------
+# Командний центр
+# ----------------------------------------------------------------------------
+def downstream(nodes: list, start: str) -> set:
+    """Вузол і всі, хто живиться від нього за полем parent (без урахування резерву)."""
+    off = {start}
+    while True:
+        more = {n["name"] for n in nodes if n.get("parent") in off} - off
+        if not more:
+            return off
+        off |= more
+
+
+def render_command(role: str) -> None:
+    ss = st.session_state
+    t_idx, t_cas, t_job, t_find = st.tabs(["Індекс стану", "Каскадне відключення", "Наряди бригадам", "Пошук усюди"])
+
+    with t_idx:
+        active = [a for a in ss.alerts if a["status"] != "Вирішено"]
+        loss = {
+            "Критичні сповіщення": min(10 * sum(a["severity"] == "Критично" for a in active), 40),
+            "Канали ОТ": min(8 * sum(o["status"] != STATUS_OK for o in ss.ot.values()), 25),
+            "API-шлюзи": min(5 * sum(g["status"] in (STATUS_WARN, STATUS_DOWN) for g in ss.gateways.values()), 15),
+            "Відкриті інциденти": min(5 * sum(i["status"] != "Закрито" for i in ss.incidents), 20),
+        }
+        score = 100 - sum(loss.values())
+        st.metric("Індекс стану центру", f"{score} / 100")
+        st.progress(score / 100)
+        st.bar_chart(pd.DataFrame({"Чинник": list(loss), "Втрачено балів": list(loss.values())}),
+                     x="Чинник", y="Втрачено балів", horizontal=True, color="#D98A00")
+
+    with t_cas:
+        name = st.selectbox("Який вузол «вимикаємо» (лише модель)", [n["name"] for n in ss.nodes], key="z_node")
+        off = downstream(ss.nodes, name)
+        st.metric("Вузлів без живлення за моделлю", f"{len(off)} з {len(ss.nodes)}")
+        st.map(pd.DataFrame([{"lat": n["lat"], "lon": n["lon"],
+                              "color": "#D62728" if n["name"] in off else "#0B6E75"} for n in ss.nodes]),
+               color="color", size=2500)
+        st.write(", ".join(sorted(off)))
+        st.caption("Модель враховує лише зв’язки «вузол живиться від», без резервних ліній.")
+
+    with t_job:
+        jobs = ss.setdefault("jobs", [])
+        can = ROLES[role]["ack"]
+        with st.form("z_job", clear_on_submit=True):
+            where = st.selectbox("Вузол", [n["name"] for n in ss.nodes])
+            crew = st.selectbox("Бригада", [f"Бригада №{i}" for i in range(1, 8)])
+            task = st.text_input("Завдання")
+            if st.form_submit_button("Видати наряд", disabled=not can) and task.strip():
+                if any(j["Бригада"] == crew and j["Стан"] == "У роботі" for j in jobs):
+                    st.error(f"{crew} вже має незакритий наряд.")
+                else:
+                    jobs.append({"№": len(jobs) + 1, "Вузол": where, "Бригада": crew, "Завдання": task.strip(),
+                                 "Видано": f"{datetime.now():%d.%m %H:%M}", "Стан": "У роботі"})
+                    add_audit("Наряд", f"{crew}: {where}, {task.strip()}")
+        open_jobs = {f"№{j['№']} {j['Бригада']}": j for j in jobs if j["Стан"] == "У роботі"}
+        if open_jobs:
+            pick = st.selectbox("Незакриті наряди", list(open_jobs), key="z_close")
+            if st.button("Закрити наряд", disabled=not can, key="z_done"):
+                open_jobs[pick]["Стан"] = "Виконано"
+                add_audit("Наряд", f"Закрито {pick}")
+                st.rerun()
+        _table(jobs, "Нарядів ще немає.")
+
+    with t_find:
+        q = st.text_input("Слово, вузол, сервер або IP", key="z_q").strip().lower()
+        if q:
+            pool = [("Сповіщення", f"{a['source']}: {a['message']}") for a in ss.alerts]
+            pool += [("Інцидент", f"{i['id']}: {i['title']}") for i in ss.incidents]
+            pool += [("Документ", f"{d['id']}: {d['title']}") for d in ss.docs if d["level"] <= ROLES[role]["clear"]]
+            pool += [("Актив", a["name"]) for a in ss.assets]
+            pool += [("Вузол", n["name"]) for n in ss.nodes]
+            pool += [("IP-адреса", ip) for ip in ss.logs["ip"].unique()]
+            _table([{"Де": k, "Знайдено": v} for k, v in pool if q in v.lower()], "Нічого не знайдено.")
+
+
 def main() -> None:
     init_state()
     st.markdown(CSS, unsafe_allow_html=True)
@@ -4093,9 +4169,10 @@ def main() -> None:
     with st.expander("🎯 Тренажер диспетчера: перевірте свою реакцію"):
         render_drill()
 
-    (tab_sec, tab_infra, tab_ot, tab_api, tab_docs,
+    (tab_cmd, tab_sec, tab_infra, tab_ot, tab_api, tab_docs,
      tab_inc, tab_assets, tab_rep, tab_notif, tab_sw, tab_gis, tab_wx) = st.tabs(
         [
+            "🧭 Командний центр",
             "🔐 Кібербезпека та доступ",
             "🖥️ Інфраструктура",
             "📡 Диспетчерський хаб (ОТ)",
@@ -4110,6 +4187,9 @@ def main() -> None:
             "🌦️ Метеомоніторинг",
         ]
     )
+
+    with tab_cmd:
+        render_command(role)
 
     with tab_sec:
         @st.fragment(run_every=run_every)
